@@ -1,4 +1,5 @@
-"""Sincronização Open Finance (cartões): busca na Pluggy e monta uma proposta por cartão (nada é gravado)."""
+"""Sincronização Open Finance (cartões e contas correntes): busca na Pluggy e monta uma proposta por conta
+(nada é gravado)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ CHAVE_AUTO_SYNC = "pluggy_auto_sync"
 CHAVE_ULTIMA_AUTO_SYNC = "pluggy_ultima_auto_sync"
 CHAVE_PENDENCIAS_AUTO = "pluggy_pendencias_auto"
 IGNORADO = "ignorado"
+# tipo da conta na Pluggy -> tipo da conta no app
+TIPOS_PLUGGY = {"CREDIT": "cartao", "BANK": "corrente"}
 
 
 @dataclass
@@ -51,7 +54,7 @@ class PropostaPorConta:
     item_id: str
     account_id: str
     nome_pluggy: str
-    tipo: str                                  # "cartao"
+    tipo: str                                  # "cartao" | "corrente"
     desde: date
     ate: date
     resultado: ResultadoLeitura | None = None
@@ -196,18 +199,18 @@ def ultima_sincronizacao(s: Session) -> date | None:
 
 # ---------- proposta ----------
 
-def _conta_vinculada(s: Session, account_id: str) -> Conta | None:
+def _conta_vinculada(s: Session, account_id: str, tipo: str = "cartao") -> Conta | None:
     valor = vinculos_pluggy(s).get(account_id)
     if valor == IGNORADO:
         return None
     if isinstance(valor, int):
         conta = s.get(Conta, valor)
-        if conta is not None and conta.ativa and conta.tipo == "cartao":
+        if conta is not None and conta.ativa and conta.tipo == tipo:
             return conta
     # compatibilidade com vínculos antigos gravados em Conta.identificador_externo
     return s.scalar(select(Conta).where(
         Conta.identificador_externo == identificador_da_conta(account_id),
-        Conta.ativa, Conta.tipo == "cartao",
+        Conta.ativa, Conta.tipo == tipo,
     ))
 
 
@@ -222,10 +225,14 @@ def _janela_inicio(s: Session, account_id: str, hoje: date, desde: date | None) 
 
 def propor_para_conta(s: Session, pc: PropostaPorConta, conta: Conta, hoje: date, *,
                       salvar_vinculo: bool = True) -> PropostaPorConta:
-    """Gera a proposta de um cartão já escolhido (vínculo existente ou escolhido na tela)."""
+    """Gera a proposta de uma conta já escolhida (vínculo existente ou escolhido na tela)."""
+    if conta.tipo != pc.tipo:
+        raise ValueError("escolha um cartão" if pc.tipo == "cartao" else "escolha uma conta corrente")
     if salvar_vinculo:
         vincular_conta(s, pc.account_id, conta.id)
-    if pc.conta_json is not None:
+    if pc.conta_json is not None and pc.tipo == "corrente":
+        pc.resultado = resultado_de_conta(pc.conta_json, pc.transacoes_json, None, representa_fatura=False)
+    elif pc.conta_json is not None:
         comp_aberta, fech_aberta = inferir_fatura_aberta(
             pc.faturas_json, dia_fechamento=conta.dia_fechamento, hoje=hoje,
         )
@@ -240,12 +247,35 @@ def propor_para_conta(s: Session, pc: PropostaPorConta, conta: Conta, hoje: date
     return pc
 
 
+def _proposta_corrente(s: Session, cliente: ClientePluggy, item_id: str, cj: dict, nome: str, hoje: date,
+                       desde: date | None, candidatas: list[Conta]) -> PropostaPorConta:
+    """Conta corrente (`BANK`): extrato da janela até hoje, sem faturas; mesmo pipeline do OFX de conta."""
+    account_id = str(cj["id"])
+    conta = _conta_vinculada(s, account_id, "corrente")
+    inicio = _janela_inicio(s, account_id, hoje, desde)
+    try:
+        transacoes = cliente.transacoes(account_id, inicio, hoje)
+    except OpenFinanceErro as exc:
+        return PropostaPorConta(item_id, account_id, nome, "corrente", inicio, hoje,
+                                candidatas=candidatas, erro=str(exc))
+    pc = PropostaPorConta(item_id, account_id, nome, "corrente", inicio, hoje, candidatas=candidatas,
+                          conta_json=cj, transacoes_json=transacoes)
+    pc.resultado = resultado_de_conta(cj, transacoes, None, representa_fatura=False)
+    if conta is not None:
+        propor_para_conta(s, pc, conta, hoje, salvar_vinculo=False)
+    return pc
+
+
 def propor_sincronizacao(s: Session, cliente: ClientePluggy, item_ids: list[str], hoje: date,
                          desde: date | None = None) -> list[PropostaPorConta]:
-    """Uma proposta por cartão de crédito (`type == 'CREDIT'`) de cada item. Contas correntes e investimentos são
-    ignorados. Cartões marcados como ignorados não buscam transações e aparecem com `ignorada=True`."""
+    """Uma proposta por cartão de crédito (`CREDIT`) e por conta corrente (`BANK`) de cada item; investimentos são
+    ignorados. Contas marcadas como ignoradas não buscam transações e aparecem com `ignorada=True`."""
     consultar_itens(s, cliente, item_ids, hoje)
-    cartoes_app = list(s.scalars(select(Conta).where(Conta.ativa, Conta.tipo == "cartao").order_by(Conta.nome)))
+    candidatas_por_tipo = {
+        tipo: list(s.scalars(select(Conta).where(Conta.ativa, Conta.tipo == tipo).order_by(Conta.nome)))
+        for tipo in TIPOS_PLUGGY.values()
+    }
+    cartoes_app = candidatas_por_tipo["cartao"]
     propostas: list[PropostaPorConta] = []
     for item_id in item_ids:
         try:
@@ -253,15 +283,22 @@ def propor_sincronizacao(s: Session, cliente: ClientePluggy, item_ids: list[str]
         except OpenFinanceErro as exc:
             propostas.append(PropostaPorConta(item_id, "", item_id, "cartao", hoje, hoje, erro=str(exc)))
             continue
+        # cartões primeiro, depois contas correntes (ordem estável na tela)
+        contas_pluggy = sorted(contas_pluggy, key=lambda c: c.get("type") != "CREDIT")
         for cj in contas_pluggy:
-            if cj.get("type") != "CREDIT":
+            tipo_app = TIPOS_PLUGGY.get(cj.get("type"))
+            if tipo_app is None:
                 continue
             account_id = str(cj["id"])
             nome = cj.get("name") or account_id
             _salvar_nome_conta(s, account_id, nome)
             if conta_ignorada(s, account_id):
-                propostas.append(PropostaPorConta(item_id, account_id, nome, "cartao", hoje, hoje,
-                                                  candidatas=list(cartoes_app), ignorada=True))
+                propostas.append(PropostaPorConta(item_id, account_id, nome, tipo_app, hoje, hoje,
+                                                  candidatas=list(candidatas_por_tipo[tipo_app]), ignorada=True))
+                continue
+            if tipo_app == "corrente":
+                propostas.append(_proposta_corrente(s, cliente, item_id, cj, nome, hoje, desde,
+                                                    list(candidatas_por_tipo["corrente"])))
                 continue
             conta = _conta_vinculada(s, account_id)
             inicio = _janela_inicio(s, account_id, hoje, desde)
@@ -325,7 +362,7 @@ def motivo_bloqueio_auto(pc: PropostaPorConta) -> str | None:
     if pc.erro:
         return pc.erro
     if pc.conta is None:
-        return "cartão ainda não vinculado"
+        return "cartão ainda não vinculado" if pc.tipo == "cartao" else "conta ainda não vinculada"
     if pc.proposta is None:
         return "proposta indisponível"
     if pc.proposta.avisos:

@@ -123,6 +123,14 @@ def test_pagamento_recebido_e_debito_automatico_no_cartao():
     assert [t.tipo_sugerido for t in res.transacoes] == ["pagamento_fatura", "pagamento_fatura"]
 
 
+def test_pagamento_c6_inclusao_de_pagamento_no_cartao():
+    tx = [{"id": "c6", "date": "2026-11-06T00:00:00.000Z", "description": "Inclusao de Pagamento Ciclo Corrente",
+           "descriptionRaw": "Inclusao de Pagamento Ciclo Corrente", "amount": 4366.67, "type": "CREDIT",
+           "status": "POSTED"}]
+    res = resultado_de_conta(conta("CREDIT"), tx, [])
+    assert [t.tipo_sugerido for t in res.transacoes] == ["pagamento_fatura"]
+
+
 def test_inferir_fatura_aberta_itau_e_nubank():
     bills_itau = [{"id": "b1", "billClosingDate": "2026-11-03T00:00:00.000Z"}]
     assert inferir_fatura_aberta(bills_itau, dia_fechamento=3, hoje=date(2026, 11, 27)) == ("2026-12", date(2026, 12, 3))

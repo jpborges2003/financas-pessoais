@@ -60,11 +60,16 @@ def contas(session):
     return corrente, cartao
 
 
-def test_filtra_somente_cartoes_e_janela_45_dias_ate_fechamento(session, contas):
+def test_cartao_e_conta_corrente_janela_45_dias(session, contas):
     chamadas = []
     props = propor_sincronizacao(session, cliente_fake(chamadas=chamadas), ["it1"], HOJE_TESTE)
-    # conta corrente da Pluggy é ignorada; só entra o cartão CREDIT
-    assert [(p.account_id, p.tipo) for p in props] == [("acc-cartao-0001", "cartao")]
+    # cartão (CREDIT) primeiro, depois a conta corrente (BANK)
+    assert [(p.account_id, p.tipo) for p in props] == [("acc-cartao-0001", "cartao"), ("acc-corrente-0001", "corrente")]
+    corr = props[1]
+    assert corr.conta is None and corr.resultado is not None and corr.resultado.tipo_conta == "corrente"
+    assert [c.nome for c in corr.candidatas] == ["Corrente"]
+    assert (corr.desde, corr.ate) == (date(2026, 8, 21), HOJE_TESTE)  # conta: até hoje, sem fatura
+    assert corr.resultado.saldo_final_informado == 15432055
     assert props[0].conta is None and props[0].proposta is None and props[0].resultado is not None
     assert [c.nome for c in props[0].candidatas] == ["Cartão"]
     assert props[0].desde == date(2026, 8, 21)  # hoje (2026-10-05) - 45 dias
@@ -100,8 +105,10 @@ def test_ignorar_e_reativar_cartao_nao_busca_transacoes(session, contas):
     assert conta_ignorada(session, "acc-cartao-0001")
     chamadas = []
     props = propor_sincronizacao(session, cliente_fake(chamadas=chamadas), ["it1"], HOJE_TESTE)
-    assert len(props) == 1 and props[0].ignorada and props[0].resultado is None
-    assert not any(c[0] in ("/bills", "/v2/transactions") for c in chamadas)
+    cartoes = [p for p in props if p.tipo == "cartao"]
+    assert len(cartoes) == 1 and cartoes[0].ignorada and cartoes[0].resultado is None
+    assert not any(c[0] == "/bills" for c in chamadas)
+    assert all(c[1].get("accountId") != "acc-cartao-0001" for c in chamadas if c[0] == "/v2/transactions")
     desvincular_conta(session, "acc-cartao-0001")
     assert not conta_ignorada(session, "acc-cartao-0001")
 
@@ -272,6 +279,7 @@ def test_sincronizacao_automatica_aplica_sem_critico_e_nao_spamma_historico(sess
     _, cartao = contas
     adicionar_item(session, "it1")
     vincular_conta(session, "acc-cartao-0001", cartao.id)
+    ignorar_conta(session, "acc-corrente-0001")  # este teste é sobre o cartão
     session.flush()
 
     agora = datetime(2026, 10, 5, 10, 0)
@@ -299,6 +307,7 @@ def test_sincronizacao_automatica_bloqueia_cartao_nao_vinculado_ou_pagamento_amb
 
     _, cartao = contas
     adicionar_item(session, "it1")
+    ignorar_conta(session, "acc-corrente-0001")  # este teste é sobre o cartão
     session.flush()
 
     # Cartao ainda nao vinculado -> nao grava e registra pendencia
@@ -427,3 +436,61 @@ def test_itens_configurados(session):
     assert itens_configurados(session) == ["def"]
     with pytest.raises(ValueError):
         adicionar_item(session, " ")
+
+
+# ---------- conta corrente (BANK) ----------
+
+EXTRATO = [
+    {"id": "b1", "date": "2026-10-01T00:00:00.000Z", "description": "Salario Empresa X", "amount": 4200.0,
+     "type": "CREDIT", "status": "POSTED"},
+    {"id": "b2", "date": "2026-10-02T00:00:00.000Z", "description": "Pix enviado Fulano", "amount": -150.0,
+     "type": "DEBIT", "status": "POSTED"},
+    {"id": "b3", "date": "2026-10-04T00:00:00.000Z", "description": "Compra pendente", "amount": -10.0,
+     "type": "DEBIT", "status": "PENDING"},
+]
+
+
+def test_conta_corrente_vincular_aplicar_e_nao_duplicar(session, contas):
+    corrente, _ = contas
+    ignorar_conta(session, "acc-cartao-0001")
+    props = propor_sincronizacao(session, cliente_fake(transacoes_cartao=EXTRATO), ["it1"], HOJE_TESTE)
+    pc = next(p for p in props if p.tipo == "corrente")
+    assert len(pc.resultado.transacoes) == 2  # PENDING de conta corrente fica de fora
+    propor_para_conta(session, pc, corrente, HOJE_TESTE)
+    assert vinculos_pluggy(session)["acc-corrente-0001"] == corrente.id
+    aplicar_importacao(session, pc.proposta, hoje=HOJE_TESTE)
+    registrar_sincronizacao(session, pc.account_id, HOJE_TESTE)
+    session.commit()
+    valores = sorted(session.scalars(select(Lancamento.valor).where(Lancamento.conta_id == corrente.id)))
+    assert valores == [-15000, 420000]
+
+    # 2a sincronização: já vinculada, tudo duplicado
+    props = propor_sincronizacao(session, cliente_fake(transacoes_cartao=EXTRATO), ["it1"], HOJE_TESTE)
+    pc = next(p for p in props if p.tipo == "corrente")
+    assert pc.conta is not None and pc.conta.id == corrente.id
+    assert all(ln.status == "duplicada" for ln in pc.proposta.linhas)
+
+
+def test_vincular_conta_de_tipo_errado_recusa(session, contas):
+    corrente, cartao = contas
+    props = propor_sincronizacao(session, cliente_fake(), ["it1"], HOJE_TESTE)
+    pc_cartao, pc_corrente = props
+    with pytest.raises(ValueError, match="cartão"):
+        propor_para_conta(session, pc_cartao, corrente, HOJE_TESTE)
+    with pytest.raises(ValueError, match="conta corrente"):
+        propor_para_conta(session, pc_corrente, cartao, HOJE_TESTE)
+    assert "acc-cartao-0001" not in vinculos_pluggy(session)
+
+
+def test_sincronizacao_automatica_aplica_conta_corrente_vinculada(session, contas):
+    from datetime import datetime
+    from app.services.openfinance.sincronizar import sincronizar_automatico
+
+    corrente, _ = contas
+    adicionar_item(session, "it1")
+    ignorar_conta(session, "acc-cartao-0001")
+    vincular_conta(session, "acc-corrente-0001", corrente.id)
+    session.flush()
+    res = sincronizar_automatico(session, cliente_fake(transacoes_cartao=EXTRATO), datetime(2026, 10, 5, 10, 0),
+                                 HOJE_TESTE)
+    assert res["novas"] == 2 and res["pendencias"] == []

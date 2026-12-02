@@ -299,7 +299,7 @@
   </section>
   <section class="{{ cartao_css }} p-5 space-y-3 text-sm mt-6">
     <h2 class="font-semibold">Sincronização automática</h2>
-    <p class="text-ink-muted">Roda em segundo plano a cada 6 horas (e ao abrir o app) e aplica automaticamente cartões já vinculados quando não houver nada crítico para confirmar. Se algum cartão tiver pagamento ambíguo, aviso ou não estiver vinculado, fica aguardando sua revisão em Importar.</p>
+    <p class="text-ink-muted">Roda em segundo plano a cada 6 horas (e ao abrir o app) e aplica automaticamente cartões e contas já vinculados quando não houver nada crítico para confirmar. Se algum cartão tiver pagamento ambíguo, aviso ou não estiver vinculado, fica aguardando sua revisão em Importar.</p>
     <form method="post" action="/configuracoes/openfinance/auto" class="flex flex-wrap items-center gap-3">
       <label class="flex items-center gap-2 min-h-11 cursor-pointer">
         <input type="checkbox" name="ativo" value="1" {% if of_auto_ativo %}checked{% endif %} class="{{ check_css }}">

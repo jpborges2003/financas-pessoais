@@ -121,8 +121,8 @@ def test_fluxo_vincular_confirmar_sem_duplicar_e_preserva_id_arquivo(client, db,
     pagina = client.get(f"/importar/sincronizacao/{token}")
     assert pagina.status_code == 200
     assert "Cartao Ficticio Gold" in pagina.text
-    assert "Conta Corrente Ficticia" not in pagina.text  # só cartões
-    assert "Qual cartão do app é este?" in pagina.text
+    assert "Conta Corrente Ficticia" in pagina.text  # contas correntes também sincronizam
+    assert "Qual cartão do app é este?" in pagina.text and "Qual conta do app é esta?" in pagina.text
     assert "Confirmar todas" not in pagina.text  # nada vinculado ainda
 
     # vincula o cartão e confirma
@@ -156,7 +156,7 @@ def test_ignorar_e_reativar_cartao_na_sync_e_em_configuracoes(client, db, app_te
     db.expire_all()
     assert conta_ignorada(db, "acc-cartao-0001")
     html = client.get(f"/importar/sincronizacao/{token}").text
-    assert "Cartões ignorados" in html and "Reativar" in html
+    assert "Contas e cartões ignorados" in html and "Reativar" in html
 
     # também aparece em Configurações › Open Finance
     cfg = client.get("/configuracoes?aba=openfinance").text

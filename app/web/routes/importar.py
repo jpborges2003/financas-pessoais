@@ -492,7 +492,13 @@ def reativar_conta_pluggy(token: str, idx: int, request: Request, s: Session = D
 
                 contas_pluggy = cliente.contas(pc.item_id)
                 cj = next((c for c in contas_pluggy if str(c.get("id")) == pc.account_id), None)
-                if cj is not None:
+                if cj is not None and pc.tipo == "corrente":
+                    inicio = hoje - timedelta(days=JANELA_INICIAL_DIAS)
+                    transacoes = cliente.transacoes(pc.account_id, inicio, hoje)
+                    pc.desde, pc.ate = inicio, hoje
+                    pc.conta_json, pc.transacoes_json, pc.faturas_json = cj, transacoes, []
+                    pc.resultado = resultado_de_conta(cj, transacoes, None, representa_fatura=False)
+                elif cj is not None:
                     faturas = cliente.faturas(pc.account_id)
                     comp_aberta, fech_aberta = inferir_fatura_aberta(faturas, hoje=hoje)
                     inicio = hoje - timedelta(days=JANELA_INICIAL_DIAS)
