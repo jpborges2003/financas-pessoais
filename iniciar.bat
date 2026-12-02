@@ -1,9 +1,12 @@
 @echo off
 cd /d "%~dp0"
 if "%~1"=="--abrir" goto abrir
+rem uv instalado via "pip install --user uv" fica fora do PATH: cai para "python -m uv"
+set "UV=uv"
+where uv >nul 2>nul || set "UV=python -m uv"
 rem Abre o navegador so quando o servidor responder (a subida pode levar ~30 s).
 start "" /min cmd /c ""%~f0" --abrir"
-uv run uvicorn app.main:criar_app --factory --host 127.0.0.1 --port 8000
+%UV% run uvicorn app.main:criar_app --factory --host 127.0.0.1 --port 8000
 goto :eof
 
 :abrir
